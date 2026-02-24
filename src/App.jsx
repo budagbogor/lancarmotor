@@ -328,29 +328,7 @@ function App() {
   }
 
   async function debugSupabase() {
-    if (!supabase) {
-      alert('Supabase client not initialized (URL/Key missing)');
-      return;
-    }
-    
-    // 1. Cek Koneksi (Read)
-    const { data, error } = await supabase.from('lm_parts_price').select('*').limit(1);
-    if (error) {
-      alert(`❌ Read Error: ${error.message}\nCode: ${error.code}\nHint: ${error.hint || 'Check RLS Policy'}`);
-      return;
-    }
-    
-    // 2. Cek Write (Insert Dummy)
-    const dummy = { car_id: 999999, part_name: 'DEBUG_TEST', price: 12345 };
-    const { error: writeError } = await supabase.from('lm_parts_price').upsert(dummy);
-    
-    if (writeError) {
-      alert(`❌ Write Error: ${writeError.message}\nCode: ${writeError.code}\nHint: ${writeError.hint || 'Check RLS Policy for INSERT/UPDATE'}`);
-    } else {
-      // Cleanup
-      await supabase.from('lm_parts_price').delete().match({ car_id: 999999 });
-      alert('✅ Koneksi Supabase Sukses! (Read & Write OK)');
-    }
+    // Debug function removed
   }
 
   const tabs = useMemo(
@@ -382,7 +360,6 @@ function App() {
             </div>
           )}
           <div className="header-actions">
-            <button onClick={debugSupabase} style={{fontSize: '10px', padding: '4px', background: '#333', color: 'white', marginRight: '8px', border: 'none', borderRadius: '4px'}}>🔍 Cek DB</button>
             <button className="btn-clear" onClick={clearAll}>
               Reset
             </button>
