@@ -1,15 +1,83 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import './index.css';
 import { BRANDS, BRAND_ABBR, CARS } from './data/cars';
-import { ALL_PARTS, PART_CATEGORIES } from './data/parts';
+import { PART_CATEGORIES } from './data/parts';
 import { supabase } from './lib/supabaseClient';
 
+const LEGACY_TABLE = 'lm_parts_price';
+const MULTI_TABLE = 'lm_parts_price_multi';
+const CUSTOM_PARTS_KEY = 'lancar_motor_custom_parts';
+
+function normalizePartKey(part) {
+  return part.replace(/\s+/g, '_');
+}
+
+function normalizePartName(name) {
+  return (name || '').trim().replace(/\s+/g, ' ');
+}
+
+function loadCustomParts() {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PARTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => ({
+        category: normalizePartName(item?.category),
+        name: normalizePartName(item?.name),
+      }))
+      .filter((item) => item.category && item.name);
+  } catch {
+    return [];
+  }
+}
+
+function mergeCategories(baseCategories, customParts) {
+  const next = baseCategories.map((c) => ({
+    ...c,
+    parts: Array.isArray(c.parts) ? [...c.parts] : [],
+  }));
+
+  const labelIndex = new Map(next.map((c, idx) => [c.label, idx]));
+  for (const item of customParts || []) {
+    const idx = labelIndex.get(item.category);
+    if (idx === undefined) continue;
+    const existing = new Set(next[idx].parts.map((p) => p.toLowerCase()));
+    if (!existing.has(item.name.toLowerCase())) {
+      next[idx].parts.push(item.name);
+    }
+  }
+
+  return next;
+}
+
 function buildStorageKey(carId, part) {
-  return `lm_${carId}_${part.replace(/\s+/g, '_')}`;
+  return `lm_${carId}_${normalizePartKey(part)}`;
+}
+
+function buildStorageKey2(carId, part) {
+  return `lm_${carId}_${normalizePartKey(part)}_p2`;
+}
+
+function buildPriceKey(carId, part, slot = 1) {
+  return slot === 2 ? buildStorageKey2(carId, part) : buildStorageKey(carId, part);
 }
 
 function buildBrandKey(carId, part) {
-  return `lm_${carId}_brand_${part.replace(/\s+/g, '_')}`;
+  return `lm_${carId}_brand_${normalizePartKey(part)}`;
+}
+
+function buildBrandKey2(carId, part) {
+  return `lm_${carId}_brand2_${normalizePartKey(part)}`;
+}
+
+function buildBrandKeySlot(carId, part, slot = 1) {
+  return slot === 2 ? buildBrandKey2(carId, part) : buildBrandKey(carId, part);
+}
+
+function normalizeBrandText(value) {
+  return (value || '').trim().replace(/\s+/g, ' ');
 }
 
 function App() {
@@ -20,6 +88,22 @@ function App() {
   const [priceData, setPriceData] = useState({});
   const [toast, setToast] = useState('');
   const [lastUpdate, setLastUpdate] = useState(null);
+  const [customParts, setCustomParts] = useState([]);
+  const [showAddPart, setShowAddPart] = useState(false);
+  const [newPartCategory, setNewPartCategory] = useState(PART_CATEGORIES[0]?.label || '');
+  const [newPartName, setNewPartName] = useState('');
+  const multiTableSupportedRef = useRef(false);
+  const warnedMultiMissingRef = useRef(false);
+
+  const categories = useMemo(
+    () => mergeCategories(PART_CATEGORIES, customParts),
+    [customParts]
+  );
+
+  const allParts = useMemo(
+    () => categories.flatMap((c) => c.parts),
+    [categories]
+  );
 
   useEffect(() => {
     // 1. Load dari LocalStorage dulu untuk tampilan instan
@@ -33,34 +117,61 @@ function App() {
     } catch {
       setPriceData({});
     }
+    setCustomParts(loadCustomParts());
 
     // 2. Fetch data terbaru dari Supabase
     async function fetchData() {
       if (!supabase) return;
-      
-      const { data, error } = await supabase.from('lm_parts_price').select('*');
-      
-      if (error) {
-        console.error('Error fetching data:', error);
+
+      const [legacyRes, multiRes] = await Promise.all([
+        supabase.from(LEGACY_TABLE).select('*'),
+        supabase.from(MULTI_TABLE).select('*'),
+      ]);
+
+      const { data: legacyData, error: legacyError } = legacyRes;
+      const { data: multiData, error: multiError } = multiRes;
+
+      multiTableSupportedRef.current = !multiError;
+
+      if (legacyError && multiError) {
+        console.error('Error fetching data:', legacyError);
         return;
       }
-      
-      if (data && data.length > 0) {
-        // Konversi data dari format DB ke format state aplikasi
-        const newData = {};
-        data.forEach(row => {
+      if (legacyError) {
+        console.error('Error fetching data:', legacyError);
+      }
+
+      const newData = {};
+
+      if (legacyData && legacyData.length > 0) {
+        legacyData.forEach((row) => {
           if (row.price) {
-            const key = buildStorageKey(row.car_id, row.part_name);
+            const key = buildPriceKey(row.car_id, row.part_name, 1);
             newData[key] = String(row.price);
           }
           if (row.part_brand && row.part_brand !== 'Original') {
-            const brandKey = buildBrandKey(row.car_id, row.part_name);
+            const brandKey = buildBrandKeySlot(row.car_id, row.part_name, 1);
             newData[brandKey] = row.part_brand;
           }
         });
-        
-        // Gabungkan dengan data lokal (prioritas data server jika ada, tapi jangan hapus lokal yang belum tersync)
-        setPriceData(prev => ({ ...prev, ...newData }));
+      }
+
+      if (!multiError && multiData && multiData.length > 0) {
+        multiData.forEach((row) => {
+          const slot = Number(row.slot) === 2 ? 2 : 1;
+          if (row.price) {
+            const key = buildPriceKey(row.car_id, row.part_name, slot);
+            newData[key] = String(row.price);
+          }
+          if (row.part_brand && row.part_brand !== 'Original') {
+            const brandKey = buildBrandKeySlot(row.car_id, row.part_name, slot);
+            newData[brandKey] = row.part_brand;
+          }
+        });
+      }
+
+      if (Object.keys(newData).length > 0) {
+        setPriceData((prev) => ({ ...prev, ...newData }));
       }
     }
 
@@ -73,6 +184,13 @@ function App() {
     } catch {
     }
   }, [priceData]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOM_PARTS_KEY, JSON.stringify(customParts));
+    } catch {
+    }
+  }, [customParts]);
 
   function updateTimestamp() {
     const now = new Date();
@@ -102,33 +220,43 @@ function App() {
           (car.year || '').includes(q);
         if (!match) return false;
       }
-      const filledCount = ALL_PARTS.filter((p) => getVal(priceData, car.id, p)).length;
+      const filledCount = allParts.filter(
+        (p) => getVal(priceData, car.id, p, 1) || getVal(priceData, car.id, p, 2)
+      ).length;
       if (fillFilter === 'filled' && filledCount === 0) return false;
       if (fillFilter === 'empty' && filledCount > 0) return false;
       return true;
     });
-  }, [search, brandFilter, fillFilter, priceData]);
+  }, [search, brandFilter, fillFilter, priceData, allParts]);
 
   const statsFilledPercent = useMemo(() => {
-    const total = CARS.length * ALL_PARTS.length;
-    const filled = Object.keys(priceData).length;
+    const total = CARS.length * allParts.length;
+    const filled = CARS.reduce((sum, car) => {
+      const carFilled = allParts.filter((p) => {
+        const key1 = buildPriceKey(car.id, p, 1);
+        const key2 = buildPriceKey(car.id, p, 2);
+        return Boolean(priceData[key1] || priceData[key2]);
+      }).length;
+      return sum + carFilled;
+    }, 0);
     if (!total) return 0;
     return Math.round((filled / total) * 100);
-  }, [priceData]);
+  }, [priceData, allParts]);
 
-  function getVal(state, carId, part) {
-    const key = buildStorageKey(carId, part);
+  function getVal(state, carId, part, slot = 1) {
+    const key = buildPriceKey(carId, part, slot);
     return state[key] || '';
   }
 
-  function getBrand(state, carId, part) {
-    const key = buildBrandKey(carId, part);
+  function getBrand(state, carId, part, slot = 1) {
+    const key = buildBrandKeySlot(carId, part, slot);
+    if (slot === 2) return state[key] || '';
     return state[key] || 'Original';
   }
 
-  function setVal(carId, part, value) {
+  function setVal(carId, part, value, slot = 1) {
     setPriceData((prev) => {
-      const key = buildStorageKey(carId, part);
+      const key = buildPriceKey(carId, part, slot);
       const next = { ...prev };
       if (value) next[key] = value;
       else delete next[key];
@@ -136,19 +264,30 @@ function App() {
     });
   }
 
-  function setBrand(carId, part, value) {
+  function setBrand(carId, part, value, slot = 1) {
     setPriceData((prev) => {
-      const key = buildBrandKey(carId, part);
-      const clean = (value || '').trim();
-      const next = { ...prev };
-      if (clean && clean !== 'Original') next[key] = clean;
-      else delete next[key];
-      return next;
+      return setBrandInState(prev, carId, part, value, slot);
     });
   }
 
+  function setBrandInState(state, carId, part, value, slot = 1) {
+    const key = buildBrandKeySlot(carId, part, slot);
+    const clean = normalizeBrandText(value);
+    const next = { ...state };
+    if (slot === 2) {
+      if (clean && clean !== 'Original') next[key] = clean;
+      else delete next[key];
+    } else {
+      if (clean && clean !== 'Original') next[key] = clean;
+      else delete next[key];
+    }
+    return next;
+  }
+
   function countFilled(carId) {
-    return ALL_PARTS.filter((p) => getVal(priceData, carId, p)).length;
+    return allParts.filter(
+      (p) => getVal(priceData, carId, p, 1) || getVal(priceData, carId, p, 2)
+    ).length;
   }
 
   function formatNum(n) {
@@ -161,9 +300,9 @@ function App() {
     setTimeout(() => setToast(''), 1800);
   }
 
-  function buildPartRow(state, car, part) {
-    const price = getVal(state, car.id, part);
-    const brand = getBrand(state, car.id, part);
+  function buildLegacyPartRow(state, car, part) {
+    const price = getVal(state, car.id, part, 1);
+    const brand = getBrand(state, car.id, part, 1);
     
     // Jika data kosong, kembalikan object khusus untuk indikasi delete
     if (!price && (!brand || brand === 'Original')) {
@@ -186,6 +325,36 @@ function App() {
     };
   }
 
+  function buildMultiPartRow(state, car, part, slot) {
+    const price = getVal(state, car.id, part, slot);
+    const brand = getBrand(state, car.id, part, slot);
+
+    const isEmpty =
+      slot === 2
+        ? !price && !brand
+        : !price && (!brand || brand === 'Original');
+
+    if (isEmpty) {
+      return { _action: 'delete', car_id: car.id, part_name: part, slot };
+    }
+
+    return {
+      _action: 'upsert',
+      car_id: car.id,
+      car_name: car.name,
+      car_code: car.code || null,
+      car_brand: car.brand,
+      car_brand2: car.brand2 || null,
+      car_year: car.year || null,
+      car_engine: car.engine || null,
+      part_name: part,
+      slot,
+      price: price ? Number(price) : null,
+      part_brand: brand || (slot === 1 ? 'Original' : null),
+      updated_at: new Date().toISOString(),
+    };
+  }
+
   async function syncPartsToSupabase(carId, parts, state) {
     const dataState = state || priceData;
     if (!supabase) {
@@ -195,13 +364,21 @@ function App() {
     const car = CARS.find((c) => c.id === carId);
     if (!car) return;
 
-    const rows = parts.map((p) => buildPartRow(dataState, car, p));
+    const useMulti = Boolean(multiTableSupportedRef.current);
+    const rows = useMulti
+      ? parts.flatMap((p) => [
+          buildMultiPartRow(dataState, car, p, 1),
+          buildMultiPartRow(dataState, car, p, 2),
+        ])
+      : parts.map((p) => buildLegacyPartRow(dataState, car, p));
     const toUpsert = rows.filter(r => r._action === 'upsert').map(({ _action, ...rest }) => rest);
     const toDelete = rows.filter(r => r._action === 'delete');
 
     // Proses upsert (simpan/update)
     if (toUpsert.length > 0) {
-      const { error } = await supabase.from('lm_parts_price').upsert(toUpsert, { onConflict: 'car_id,part_name' });
+      const { error } = useMulti
+        ? await supabase.from(MULTI_TABLE).upsert(toUpsert, { onConflict: 'car_id,part_name,slot' })
+        : await supabase.from(LEGACY_TABLE).upsert(toUpsert, { onConflict: 'car_id,part_name' });
       if (error) {
         console.error('Supabase Upsert Error:', error);
         showToast('❌ Gagal simpan ke DB: ' + error.message);
@@ -211,11 +388,19 @@ function App() {
     // Proses delete (hapus data kosong dari DB)
     if (toDelete.length > 0) {
       for (const item of toDelete) {
-        const { error } = await supabase
-          .from('lm_parts_price')
-          .delete()
-          .match({ car_id: item.car_id, part_name: item.part_name });
-          
+        const query = useMulti
+          ? supabase.from(MULTI_TABLE).delete().match({
+              car_id: item.car_id,
+              part_name: item.part_name,
+              slot: item.slot,
+            })
+          : supabase.from(LEGACY_TABLE).delete().match({
+              car_id: item.car_id,
+              part_name: item.part_name,
+            });
+
+        const { error } = await query;
+
         if (error) {
           console.error('Supabase Delete Error:', error);
         }
@@ -223,20 +408,55 @@ function App() {
     }
   }
 
-  async function handlePriceChange(carId, part, displayValue) {
+  function warnMultiMissing() {
+    if (warnedMultiMissingRef.current) return;
+    warnedMultiMissingRef.current = true;
+    showToast('⚠️ DB belum mendukung harga merk ke-2. Jalankan SQL migrasi Supabase.');
+  }
+
+  function clearSecondOffer(carId, part) {
+    const nextState = { ...priceData };
+    delete nextState[buildPriceKey(carId, part, 2)];
+    delete nextState[buildBrandKeySlot(carId, part, 2)];
+    setPriceData(nextState);
+    showToast('🗑️ Merk kedua dihapus');
+    updateTimestamp();
+
+    if (!multiTableSupportedRef.current) {
+      warnMultiMissing();
+      return;
+    }
+
+    syncPartsToSupabase(carId, [part], nextState).catch(() => {});
+  }
+
+  async function handlePriceChange(carId, part, displayValue, slot = 1) {
     const raw = displayValue.replace(/\D/g, '');
-    const key = buildStorageKey(carId, part);
+    const key = buildPriceKey(carId, part, slot);
     const nextState = { ...priceData };
     if (raw) nextState[key] = raw;
     else delete nextState[key];
 
-    const currentBrand = getBrand(nextState, carId, part);
-    const isEmpty = !raw && (!currentBrand || currentBrand === 'Original');
+    const currentBrand = getBrand(nextState, carId, part, slot);
+    const isEmpty =
+      slot === 2
+        ? !raw && !currentBrand
+        : !raw && (!currentBrand || currentBrand === 'Original');
 
     setPriceData(nextState);
-    showToast(isEmpty ? '🗑️ Data dihapus dari database' : '✓ Tersimpan otomatis');
+    showToast(
+      isEmpty
+        ? '🗑️ Data dihapus dari database'
+        : slot === 2 && !multiTableSupportedRef.current
+          ? '✓ Tersimpan lokal'
+          : '✓ Tersimpan otomatis'
+    );
     updateTimestamp();
     try {
+      if (slot === 2 && !multiTableSupportedRef.current) {
+        warnMultiMissing();
+        return;
+      }
       await syncPartsToSupabase(carId, [part], nextState);
     } catch (err) {
       console.error(err);
@@ -244,24 +464,44 @@ function App() {
     }
   }
 
-  function handlePriceInput(carId, part, displayValue) {
+  function handlePriceInput(carId, part, displayValue, slot = 1) {
     const raw = displayValue.replace(/\D/g, '');
-    setVal(carId, part, raw);
+    setVal(carId, part, raw, slot);
   }
 
-  function handleBrandInput(carId, part, value) {
-    setBrand(carId, part, value);
+  function handleBrandInput(carId, part, slot, value) {
+    setBrand(carId, part, value, slot);
   }
 
-  async function handleBrandCommit(carId, part) {
-    const currentBrand = getBrand(priceData, carId, part);
-    const currentPrice = getVal(priceData, carId, part);
-    const isEmpty = !currentPrice && (!currentBrand || currentBrand === 'Original');
+  async function handleBrandCommit(carId, part, slot, nextBrandValue) {
+    const nextState =
+      typeof nextBrandValue === 'string'
+        ? setBrandInState(priceData, carId, part, nextBrandValue, slot)
+        : priceData;
+    const currentBrand = getBrand(nextState, carId, part, slot);
+    const currentPrice = getVal(nextState, carId, part, slot);
+    const isEmpty =
+      slot === 2
+        ? !currentPrice && !currentBrand
+        : !currentPrice && (!currentBrand || currentBrand === 'Original');
 
-    showToast(isEmpty ? '🗑️ Data dihapus dari database' : '✓ Merek tersimpan otomatis');
+    if (typeof nextBrandValue === 'string') {
+      setPriceData(nextState);
+    }
+    showToast(
+      isEmpty
+        ? '🗑️ Data dihapus dari database'
+        : slot === 2 && !multiTableSupportedRef.current
+          ? '✓ Tersimpan lokal'
+          : '✓ Merek tersimpan otomatis'
+    );
     updateTimestamp();
     try {
-      await syncPartsToSupabase(carId, [part]);
+      if (slot === 2 && !multiTableSupportedRef.current) {
+        warnMultiMissing();
+        return;
+      }
+      await syncPartsToSupabase(carId, [part], nextState);
     } catch {
     }
   }
@@ -272,8 +512,8 @@ function App() {
     if (!raw && !brandVal) return;
     const parts = category.parts;
     parts.forEach((part) => {
-      if (raw) setVal(carId, part, raw);
-      if (brandVal) setBrand(carId, part, brandVal);
+      if (raw) setVal(carId, part, raw, 1);
+      if (brandVal) setBrand(carId, part, brandVal, 1);
     });
     showToast('✓ Bulk diterapkan');
     updateTimestamp();
@@ -289,15 +529,16 @@ function App() {
     try {
       localStorage.removeItem('lancar_motor_data');
       if (supabase) {
-        // Hapus semua data di tabel supabase
-        // Filter: car_id tidak sama dengan string kosong (semua car_id pasti ada isinya)
-        const { error } = await supabase.from('lm_parts_price').delete().neq('car_id', '___'); 
-        
-        if (error) {
-           console.error('Reset DB Error:', error);
-           showToast('❌ Gagal reset DB: ' + error.message);
+        const legacyDel = supabase.from(LEGACY_TABLE).delete().neq('car_id', '___');
+        const multiDel = supabase.from(MULTI_TABLE).delete().neq('car_id', '___');
+
+        const [legacyRes, multiRes] = await Promise.all([legacyDel, multiDel]);
+
+        if (legacyRes.error && multiRes.error) {
+          console.error('Reset DB Error:', legacyRes.error);
+          showToast('❌ Gagal reset DB: ' + legacyRes.error.message);
         } else {
-           showToast('🗑️ Semua data direset');
+          showToast('🗑️ Semua data direset');
         }
       }
     } catch (err) {
@@ -307,12 +548,19 @@ function App() {
   }
 
   function exportCSV() {
-    const partHeaders = ALL_PARTS.flatMap((p) => [`${p} - Harga`, `${p} - Merek`]);
+    const partHeaders = allParts.flatMap((p) => [
+      `${p} - Harga`,
+      `${p} - Merek`,
+      `${p} - Harga 2`,
+      `${p} - Merek 2`,
+    ]);
     const rows = [['Merek', 'Nama Mobil', 'Kode', 'Tahun', 'Engine', ...partHeaders]];
     CARS.forEach((car) => {
-      const cols = ALL_PARTS.flatMap((p) => [
-        getVal(priceData, car.id, p) || '',
-        getBrand(priceData, car.id, p),
+      const cols = allParts.flatMap((p) => [
+        getVal(priceData, car.id, p, 1) || '',
+        getBrand(priceData, car.id, p, 1),
+        getVal(priceData, car.id, p, 2) || '',
+        getBrand(priceData, car.id, p, 2),
       ]);
       rows.push([car.brand, car.name, car.code, car.year, car.engine, ...cols]);
     });
@@ -331,22 +579,105 @@ function App() {
     // Debug function removed
   }
 
-  const tabs = useMemo(
-    () => [
+  const tabs = useMemo(() => {
+    return [
       { id: 'all', label: '📋 Semua' },
-      ...PART_CATEGORIES.map((c) => ({ id: c.label, label: `${c.icon} ${c.label}` })),
-    ],
-    []
-  );
+      ...categories.map((c) => ({ id: c.label, label: `${c.icon} ${c.label}` })),
+    ];
+  }, [categories]);
 
   const activeCategory =
-    activeTab === 'all' ? null : PART_CATEGORIES.find((c) => c.label === activeTab) || null;
+    activeTab === 'all' ? null : categories.find((c) => c.label === activeTab) || null;
+
+  function openAddPartModal() {
+    const preferredCategory =
+      activeTab !== 'all'
+        ? activeTab
+        : categories[0]?.label || PART_CATEGORIES[0]?.label || '';
+    setNewPartCategory(preferredCategory);
+    setNewPartName('');
+    setShowAddPart(true);
+  }
+
+  function saveNewPart() {
+    const name = normalizePartName(newPartName);
+    const category = normalizePartName(newPartCategory);
+    if (!category) {
+      showToast('❌ Pilih kategori dulu');
+      return;
+    }
+    if (!name) {
+      showToast('❌ Nama part tidak boleh kosong');
+      return;
+    }
+
+    const cat = categories.find((c) => c.label === category);
+    if (!cat) {
+      showToast('❌ Kategori tidak ditemukan');
+      return;
+    }
+
+    const exists = cat.parts.some((p) => p.toLowerCase() === name.toLowerCase());
+    if (exists) {
+      showToast('ℹ️ Part sudah ada di kategori ini');
+      setShowAddPart(false);
+      setActiveTab(category);
+      return;
+    }
+
+    setCustomParts((prev) => [...prev, { category, name }]);
+    showToast('✓ Part baru ditambahkan');
+    setShowAddPart(false);
+    setActiveTab(category);
+  }
 
   return (
     <>
       <div id="toast" className={toast ? 'show' : ''}>
         {toast || '✓ Data disimpan'}
       </div>
+      {showAddPart && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowAddPart(false);
+          }}
+        >
+          <div className="modal">
+            <div className="modal-title">Tambah Part Baru</div>
+            <div className="modal-body">
+              <div className="modal-label">Kategori</div>
+              <select
+                className="modal-select"
+                value={newPartCategory}
+                onChange={(e) => setNewPartCategory(e.target.value)}
+              >
+                {categories.map((c) => (
+                  <option key={c.label} value={c.label}>
+                    {c.icon} {c.label}
+                  </option>
+                ))}
+              </select>
+              <div className="modal-label">Nama Part</div>
+              <input
+                className="modal-input"
+                type="text"
+                placeholder="Contoh: Seal Cover Valve"
+                value={newPartName}
+                onChange={(e) => setNewPartName(e.target.value)}
+              />
+            </div>
+            <div className="modal-actions">
+              <button className="btn-clear" onClick={() => setShowAddPart(false)}>
+                Batal
+              </button>
+              <button className="btn-export" onClick={saveNewPart}>
+                Simpan
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <header>
         <div className="header-inner">
           <div className="logo">
@@ -362,6 +693,9 @@ function App() {
           <div className="header-actions">
             <button className="btn-clear" onClick={clearAll}>
               Reset
+            </button>
+            <button className="btn-add-part" onClick={openAddPartModal}>
+              + Tambah Part
             </button>
             <button className="btn-export" onClick={exportCSV}>
               <svg
@@ -398,7 +732,7 @@ function App() {
             </div>
             <div className="stat">
               <div>
-                <div className="stat-num">{ALL_PARTS.length}</div>
+              <div className="stat-num">{allParts.length}</div>
                 <div className="stat-label">Tipe Komponen</div>
               </div>
             </div>
@@ -497,6 +831,8 @@ function App() {
               activeTab={activeTab}
               activeCategory={activeCategory}
               priceData={priceData}
+              categoriesAll={categories}
+              allParts={allParts}
               getVal={getVal}
               getBrand={getBrand}
               formatNum={formatNum}
@@ -505,6 +841,7 @@ function App() {
               onPriceInput={handlePriceInput}
               onBrandInput={handleBrandInput}
               onBrandCommit={handleBrandCommit}
+              onClearSecondOffer={clearSecondOffer}
               onBulkFill={handleBulkFill}
             />
           ))
@@ -519,6 +856,8 @@ function CarCard({
   activeTab,
   activeCategory,
   priceData,
+  categoriesAll,
+  allParts,
   getVal,
   getBrand,
   formatNum,
@@ -527,11 +866,13 @@ function CarCard({
    onPriceInput,
   onBrandInput,
   onBrandCommit,
+  onClearSecondOffer,
   onBulkFill,
 }) {
   const [open, setOpen] = useState(false);
   const [bulkPrice, setBulkPrice] = useState('');
   const [bulkBrand, setBulkBrand] = useState('');
+  const [extraBrandFields, setExtraBrandFields] = useState({});
 
   useEffect(() => {
     const saved = sessionStorage.getItem('open_' + car.id);
@@ -544,7 +885,7 @@ function CarCard({
   }, [open, car.id]);
 
   const filled = countFilled(car.id);
-  const total = ALL_PARTS.length;
+  const total = allParts.length;
   const pct = Math.round((filled / total) * 100);
   const brandAbbr = BRAND_ABBR[car.brand] || car.brand.substring(0, 3).toUpperCase();
   const brandClass = BRANDS[car.brand] || 'brand-toyota';
@@ -552,8 +893,8 @@ function CarCard({
 
   const categories =
     activeTab === 'all'
-      ? PART_CATEGORIES
-      : PART_CATEGORIES.filter((c) => c.label === activeTab);
+      ? categoriesAll
+      : categoriesAll.filter((c) => c.label === activeTab);
 
   return (
     <div className={`car-card${open ? ' open' : ''}`}>
@@ -632,10 +973,15 @@ function CarCard({
               </div>
               <div className="parts-grid">
                 {cat.parts.map((part) => {
-                  const value = getVal(priceData, car.id, part);
-                  const brandVal = getBrand(priceData, car.id, part);
+                  const value = getVal(priceData, car.id, part, 1);
+                  const brandVal = getBrand(priceData, car.id, part, 1);
+                  const value2 = getVal(priceData, car.id, part, 2);
+                  const brandVal2 = getBrand(priceData, car.id, part, 2);
                   const isCustomBrand = brandVal !== 'Original';
+                  const showSecondBrand =
+                    Boolean(value2) || Boolean(brandVal2) || Boolean(extraBrandFields[part]);
                   const displayValue = value ? formatNum(value) : '';
+                  const displayValue2 = value2 ? formatNum(value2) : '';
                   return (
                     <div
                       key={part}
@@ -651,25 +997,78 @@ function CarCard({
                           placeholder="0"
                           value={displayValue}
                           onChange={(e) => {
-                            onPriceInput(car.id, part, e.target.value);
+                            onPriceInput(car.id, part, e.target.value, 1);
                           }}
                           onBlur={(e) => {
-                            onPriceChange(car.id, part, e.target.value);
+                            onPriceChange(car.id, part, e.target.value, 1);
                           }}
                         />
                       </div>
                       <div className="part-brand-wrap">
-                        <span className="part-brand-icon">🏷</span>
-                        <input
-                          className={`part-brand-input${
-                            isCustomBrand ? ' custom-brand' : ''
-                          }`}
-                          type="text"
-                          placeholder="Original"
-                          value={brandVal}
-                          onChange={(e) => onBrandInput(car.id, part, e.target.value)}
-                          onBlur={() => onBrandCommit(car.id, part)}
-                        />
+                        <div className="part-brand-row">
+                          <span className="part-brand-icon">🏷</span>
+                          <input
+                            className={`part-brand-input${
+                              isCustomBrand ? ' custom-brand' : ''
+                            }`}
+                            type="text"
+                            placeholder="Original"
+                            value={brandVal}
+                            onChange={(e) => onBrandInput(car.id, part, 1, e.target.value)}
+                            onBlur={() => onBrandCommit(car.id, part, 1)}
+                          />
+                        </div>
+                        {showSecondBrand ? (
+                          <div className="part-brand-extra">
+                            <div className="part-input-wrap">
+                              <span className="rp">Rp</span>
+                              <input
+                                className="part-input"
+                                type="text"
+                                inputMode="numeric"
+                                placeholder="0"
+                                value={displayValue2}
+                                onChange={(e) => {
+                                  onPriceInput(car.id, part, e.target.value, 2);
+                                }}
+                                onBlur={(e) => {
+                                  onPriceChange(car.id, part, e.target.value, 2);
+                                }}
+                              />
+                            </div>
+                            <div className="part-brand-row">
+                              <span className="part-brand-icon">🏷</span>
+                              <input
+                                className="part-brand-input custom-brand"
+                                type="text"
+                                placeholder="Merk lain"
+                                value={brandVal2}
+                                onChange={(e) => onBrandInput(car.id, part, 2, e.target.value)}
+                                onBlur={() => onBrandCommit(car.id, part, 2)}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              className="part-brand-toggle"
+                              onClick={() => {
+                                setExtraBrandFields((prev) => ({ ...prev, [part]: false }));
+                                onClearSecondOffer(car.id, part);
+                              }}
+                            >
+                              Hapus merk kedua
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="part-brand-toggle"
+                            onClick={() => {
+                              setExtraBrandFields((prev) => ({ ...prev, [part]: true }));
+                            }}
+                          >
+                            + Tambah merk
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

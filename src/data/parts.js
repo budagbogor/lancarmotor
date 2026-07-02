@@ -16,6 +16,8 @@ export const PART_CATEGORIES = [
       'Sensor CMP',
       'Sensor IAT',
       'Sensor O2',
+      'Seal Cover Valve',
+      'O ring Filter Oli',
       'Temp. Switch',
       'Tensioner',
       'Throttle Assy',
@@ -25,7 +27,7 @@ export const PART_CATEGORIES = [
   {
     label: 'Cooling System',
     icon: '🌡️',
-    parts: ['Tutup Radiator', 'Radiator', 'Motor Fan Radiator'],
+    parts: ['Tutup Radiator', 'Radiator', 'Motor Fan Radiator', 'Waterpump', 'Thermostat'],
   },
   {
     label: 'Fuel System',
@@ -40,7 +42,7 @@ export const PART_CATEGORIES = [
   {
     label: 'Brake System',
     icon: '🛑',
-    parts: ['Master Rem', 'Wheel Cylinder Rem', 'Piston Caliper', 'Rack Steer'],
+    parts: ['Master Rem', 'Wheel Cylinder Rem', 'Piston Caliper', 'Rack Steer', 'Disk Brake', 'Drum brake / Tromol'],
   },
   {
     label: 'UnderStel',
@@ -65,6 +67,8 @@ export const PART_CATEGORIES = [
     parts: [
       'Filter CVT',
       'Kopling Set',
+      'Pilot bearing Bearing',
+      'Release Bearing',
       'Seal Input Shaft',
       'Seal Output Shaft',
       'Mounting Transmisi',
