@@ -80,6 +80,22 @@ function normalizeBrandText(value) {
   return (value || '').trim().replace(/\s+/g, ' ');
 }
 
+function normalizeHeaderText(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function toRawDigits(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(Math.trunc(value));
+  }
+  return String(value).replace(/\D/g, '');
+}
+
+async function loadXlsx() {
+  return await import('xlsx');
+}
+
 function App() {
   const [search, setSearch] = useState('');
   const [brandFilter, setBrandFilter] = useState('');
@@ -94,6 +110,7 @@ function App() {
   const [newPartName, setNewPartName] = useState('');
   const multiTableSupportedRef = useRef(false);
   const warnedMultiMissingRef = useRef(false);
+  const excelInputRef = useRef(null);
 
   const categories = useMemo(
     () => mergeCategories(PART_CATEGORIES, customParts),
@@ -575,6 +592,215 @@ function App() {
     showToast('📥 CSV berhasil diunduh');
   }
 
+  function buildExcelHeaders(parts, includeCarId = true) {
+    const partHeaders = (parts || []).flatMap((p) => [
+      `${p} - Harga`,
+      `${p} - Merek`,
+      `${p} - Harga 2`,
+      `${p} - Merek 2`,
+    ]);
+    const base = ['Merek', 'Nama Mobil', 'Kode', 'Tahun', 'Engine'];
+    return includeCarId ? ['Car ID', ...base, ...partHeaders] : [...base, ...partHeaders];
+  }
+
+  async function downloadExcelTemplate() {
+    const XLSX = await loadXlsx();
+    const headers = buildExcelHeaders(allParts, true);
+    const rows = [headers];
+
+    CARS.forEach((car) => {
+      rows.push([
+        car.id,
+        car.brand || '',
+        car.name || '',
+        car.code || '',
+        car.year || '',
+        car.engine || '',
+        ...new Array(allParts.length * 4).fill(''),
+      ]);
+    });
+
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Template');
+
+    const info = [
+      ['Petunjuk Import Excel'],
+      ['1) Jangan ubah nama header kolom.'],
+      ['2) Isi harga dengan angka (boleh pakai titik/koma, akan dibaca sebagai angka).'],
+      ['3) Isi Merek 1 (kolom "... - Merek") dan Harga 1 (kolom "... - Harga").'],
+      ['4) Jika ada merk kedua: isi "... - Merek 2" dan "... - Harga 2".'],
+      ['5) Kolom "Car ID" digunakan untuk memastikan data masuk ke kendaraan yang tepat.'],
+    ];
+    const wsInfo = XLSX.utils.aoa_to_sheet(info);
+    XLSX.utils.book_append_sheet(wb, wsInfo, 'INFO');
+
+    XLSX.writeFile(wb, 'lancar_motor_template.xlsx');
+    showToast('📥 Template Excel berhasil diunduh');
+  }
+
+  function triggerExcelImport() {
+    if (excelInputRef.current) {
+      excelInputRef.current.value = '';
+      excelInputRef.current.click();
+    }
+  }
+
+  async function handleExcelFile(file) {
+    const XLSX = await loadXlsx();
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, { type: 'array' });
+    const firstSheetName = wb.SheetNames[0];
+    if (!firstSheetName) {
+      showToast('❌ Sheet Excel tidak ditemukan');
+      return;
+    }
+
+    const ws = wb.Sheets[firstSheetName];
+    const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+    if (!Array.isArray(aoa) || aoa.length < 2) {
+      showToast('❌ File Excel kosong');
+      return;
+    }
+
+    const headerRow = aoa[0].map((h) => String(h || '').trim());
+    const headerIndex = new Map(headerRow.map((h, idx) => [normalizeHeaderText(h), idx]));
+
+    const colCarId = headerIndex.get('car id');
+    const colBrand = headerIndex.get('merek');
+    const colName = headerIndex.get('nama mobil');
+    const colCode = headerIndex.get('kode');
+    const colYear = headerIndex.get('tahun');
+    const colEngine = headerIndex.get('engine');
+
+    if (colBrand === undefined || colName === undefined || colEngine === undefined) {
+      showToast('❌ Format template tidak sesuai');
+      return;
+    }
+
+    const expectedHeaders = buildExcelHeaders(allParts, false);
+    const missing = expectedHeaders.filter((h) => !headerIndex.has(normalizeHeaderText(h)));
+    if (missing.length > 0) {
+      showToast('❌ Template tidak sesuai: kolom part berbeda');
+      return;
+    }
+
+    const normalizeCode = (v) => normalizePartName(v).replace(/\s+/g, '').toLowerCase();
+    const carById = new Map(CARS.map((c) => [c.id, c]));
+    const carByCode = new Map(CARS.filter((c) => c.code).map((c) => [normalizeCode(c.code), c]));
+
+    const nextState = { ...priceData };
+    const partsChangedByCar = new Map();
+    let updatedCars = 0;
+    let slot2Found = false;
+
+    for (let r = 1; r < aoa.length; r++) {
+      const row = aoa[r];
+      if (!row || row.every((cell) => String(cell || '').trim() === '')) continue;
+
+      const rawCarId = colCarId !== undefined ? normalizePartName(row[colCarId]) : '';
+      const rawCode = colCode !== undefined ? row[colCode] : '';
+      const rawName = colName !== undefined ? normalizePartName(row[colName]) : '';
+      const rawYear = colYear !== undefined ? normalizePartName(row[colYear]) : '';
+      const rawBrand = colBrand !== undefined ? normalizePartName(row[colBrand]) : '';
+
+      let car = null;
+      if (rawCarId && carById.has(rawCarId)) {
+        car = carById.get(rawCarId);
+      } else {
+        const codeKey = normalizeCode(rawCode);
+        if (codeKey && carByCode.has(codeKey)) {
+          const cand = carByCode.get(codeKey);
+          if (!rawBrand || cand.brand === rawBrand || cand.brand2 === rawBrand) {
+            car = cand;
+          }
+        }
+      }
+      if (!car && rawName) {
+        const candidates = CARS.filter((c) => c.name === rawName);
+        if (candidates.length === 1) car = candidates[0];
+        if (!car && rawYear) {
+          const byYear = candidates.filter((c) => String(c.year || '') === rawYear);
+          if (byYear.length === 1) car = byYear[0];
+        }
+      }
+
+      if (!car) continue;
+
+      const changedParts = new Set(partsChangedByCar.get(car.id) || []);
+      let rowHasAny = false;
+
+      for (const part of allParts) {
+        const hP1 = normalizeHeaderText(`${part} - Harga`);
+        const hB1 = normalizeHeaderText(`${part} - Merek`);
+        const hP2 = normalizeHeaderText(`${part} - Harga 2`);
+        const hB2 = normalizeHeaderText(`${part} - Merek 2`);
+
+        const price1 = toRawDigits(row[headerIndex.get(hP1)]);
+        const brand1Raw = normalizeBrandText(row[headerIndex.get(hB1)]);
+        const brand1 = brand1Raw && brand1Raw !== 'Original' ? brand1Raw : '';
+
+        const price2 = toRawDigits(row[headerIndex.get(hP2)]);
+        const brand2Raw = normalizeBrandText(row[headerIndex.get(hB2)]);
+        const brand2 = brand2Raw && brand2Raw !== 'Original' ? brand2Raw : '';
+
+        if (price2 || brand2) slot2Found = true;
+
+        const keys = [
+          [buildPriceKey(car.id, part, 1), price1],
+          [buildBrandKeySlot(car.id, part, 1), brand1],
+          [buildPriceKey(car.id, part, 2), price2],
+          [buildBrandKeySlot(car.id, part, 2), brand2],
+        ];
+
+        let partChanged = false;
+        for (const [key, val] of keys) {
+          const before = nextState[key] || '';
+          if (val) {
+            if (before !== val) partChanged = true;
+            nextState[key] = val;
+          } else {
+            if (before) partChanged = true;
+            delete nextState[key];
+          }
+        }
+
+        if (partChanged) {
+          changedParts.add(part);
+          rowHasAny = true;
+        }
+      }
+
+      if (rowHasAny) {
+        partsChangedByCar.set(car.id, changedParts);
+      }
+    }
+
+    if (Object.keys(nextState).length === Object.keys(priceData).length) {
+      setPriceData(nextState);
+    } else {
+      setPriceData(nextState);
+    }
+    updateTimestamp();
+
+    if (slot2Found && !multiTableSupportedRef.current) {
+      warnedMultiMissingRef.current = false;
+      showToast('⚠️ Ada data merk ke-2. DB belum mendukung, tersimpan lokal.');
+    }
+
+    for (const [carId, partsSet] of partsChangedByCar.entries()) {
+      const parts = Array.from(partsSet);
+      if (parts.length === 0) continue;
+      updatedCars++;
+      try {
+        await syncPartsToSupabase(carId, parts, nextState);
+      } catch {
+      }
+    }
+
+    showToast(`✓ Import selesai: ${updatedCars} kendaraan`);
+  }
+
   async function debugSupabase() {
     // Debug function removed
   }
@@ -697,6 +923,25 @@ function App() {
             <button className="btn-add-part" onClick={openAddPartModal}>
               + Tambah Part
             </button>
+            <button className="btn-template" onClick={downloadExcelTemplate}>
+              Download Template
+            </button>
+            <button className="btn-import" onClick={triggerExcelImport}>
+              Upload Excel
+            </button>
+            <input
+              ref={excelInputRef}
+              className="hidden-file-input"
+              type="file"
+              accept=".xlsx,.xls"
+              onChange={(e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                handleExcelFile(file).catch(() => {
+                  showToast('❌ Gagal import Excel');
+                });
+              }}
+            />
             <button className="btn-export" onClick={exportCSV}>
               <svg
                 width="14"

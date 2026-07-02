@@ -157,6 +157,30 @@ header {
   opacity: 0.85;
 }
 
+.btn-template,
+.btn-import {
+  background: color-mix(in srgb, var(--accent) 10%, var(--input-bg));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: opacity 0.2s;
+  white-space: nowrap;
+}
+
+.btn-template:hover,
+.btn-import:hover {
+  opacity: 0.85;
+}
+
+.hidden-file-input {
+  display: none;
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -833,7 +857,9 @@ main {
 
   .btn-export,
   .btn-clear,
-  .btn-add-part {
+  .btn-add-part,
+  .btn-template,
+  .btn-import {
     padding: 8px 10px;
     font-size: 12px;
   }
